@@ -133,7 +133,7 @@ export interface ObserverServer {
 
 export interface ObserverServerDependencies {
   readonly loadRegistry?: () => Promise<CliRegistry>;
-  readonly checkInvocation?: (
+  readonly probeInvocation?: (
     cli: CliRegistry["clis"][number],
     preset: CliRegistry["clis"][number]["presets"][number],
   ) => Promise<PreflightResult>;
@@ -163,6 +163,47 @@ export async function startObserverServer(
   }));
   const coordinator = new LaunchCoordinator(paths, dependencies.launchDeliberation);
   let launchOptionsCache: { expiresAt: number; registry: CliRegistry; clis: readonly PublicLaunchCli[] } | undefined;
+  let launchOptionsRefresh: Promise<NonNullable<typeof launchOptionsCache>> | undefined;
+  const loadLaunchOptions = async (): Promise<NonNullable<typeof launchOptionsCache>> => {
+    if (launchOptionsCache && launchOptionsCache.expiresAt > Date.now()) return launchOptionsCache;
+    if (launchOptionsRefresh) return launchOptionsRefresh;
+    launchOptionsRefresh = (async () => {
+      const registry = await (dependencies.loadRegistry ?? (() => loadCliRegistry(paths.config)))();
+      const probe = dependencies.probeInvocation ?? ((cli, preset) => createAdapter(cli, preset).probe(undefined, process.cwd()));
+      const clis = await Promise.all(registry.clis.map(async (cli) => ({
+        id: cli.id,
+        presets: await Promise.all(cli.presets.map(async (preset) => {
+          try {
+            const result = await probe(cli, preset);
+            return {
+              id: preset.id,
+              model: preset.model,
+              contextBudget: preset.contextBudget,
+              options: preset.options,
+              available: result.ready,
+              ...(result.ready ? {} : { reason: redactAdapterDiagnostic(result.detail ?? "本地探测失败") }),
+            };
+          } catch (error) {
+            return {
+              id: preset.id,
+              model: preset.model,
+              contextBudget: preset.contextBudget,
+              options: preset.options,
+              available: false,
+              reason: redactAdapterDiagnostic(error instanceof Error ? error.message : String(error)),
+            };
+          }
+        })),
+      })));
+      launchOptionsCache = { expiresAt: Date.now() + 30_000, registry, clis };
+      return launchOptionsCache;
+    })();
+    try {
+      return await launchOptionsRefresh;
+    } finally {
+      launchOptionsRefresh = undefined;
+    }
+  };
   const token = randomBytes(32).toString("base64url");
   const server = createServer(async (request, response) => {
     try {
@@ -174,37 +215,7 @@ export async function startObserverServer(
         return sendError(response, 401, "UNAUTHORIZED", "Unauthorized");
       }
       if (request.method === "GET" && url.pathname === "/api/launch-options") {
-        if (!launchOptionsCache || launchOptionsCache.expiresAt <= Date.now()) {
-          const registry = await (dependencies.loadRegistry ?? (() => loadCliRegistry(paths.config)))();
-          const check = dependencies.checkInvocation ?? ((cli, preset) => createAdapter(cli, preset).check(process.cwd()));
-          const clis = await Promise.all(registry.clis.map(async (cli) => ({
-            id: cli.id,
-            presets: await Promise.all(cli.presets.map(async (preset) => {
-              try {
-                const result = await check(cli, preset);
-                return {
-                  id: preset.id,
-                  model: preset.model,
-                  contextBudget: preset.contextBudget,
-                  options: preset.options,
-                  available: result.ready,
-                  ...(result.ready ? {} : { reason: redactAdapterDiagnostic(result.detail ?? "预检失败") }),
-                };
-              } catch (error) {
-                return {
-                  id: preset.id,
-                  model: preset.model,
-                  contextBudget: preset.contextBudget,
-                  options: preset.options,
-                  available: false,
-                  reason: redactAdapterDiagnostic(error instanceof Error ? error.message : String(error)),
-                };
-              }
-            })),
-          })));
-          launchOptionsCache = { expiresAt: Date.now() + 30_000, registry, clis };
-        }
-        const { registry, clis } = launchOptionsCache!;
+        const { registry, clis } = await loadLaunchOptions();
         const activeId = await coordinator.currentDeliberationId();
         const active = activeId ? { id: activeId } : null;
         return send(response, 200, JSON.stringify({
