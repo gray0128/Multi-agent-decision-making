@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -259,7 +259,7 @@ describe("authenticated observer service", () => {
           }],
         }],
       }),
-      checkInvocation: async () => ({ ready: false, detail: "token=super-secret unavailable" }),
+      probeInvocation: async () => ({ ready: false, detail: "token=super-secret unavailable" }),
     });
     try {
       const endpoint = `http://127.0.0.1:${observer.port}/api/launch-options`;
@@ -277,6 +277,44 @@ describe("authenticated observer service", () => {
       });
       expect(APP_JS).toContain("launch-deliberation");
       expect(APP_JS).toContain("wizard-steps");
+    } finally {
+      await observer.close();
+    }
+  });
+
+  it("uses only a single local probe for concurrent launch-option requests", async () => {
+    const home = await mkdtemp(join(tmpdir(), "mad-launch-options-probe-"));
+    const paths = appPaths(home);
+    const executable = join(home, "fake-codex.sh");
+    const probeLog = join(home, "probe.log");
+    const invocationLog = join(home, "invocation.log");
+    await writeFile(executable, `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo probe >> "${probeLog}"
+  echo "fake-codex 1.0"
+  exit 0
+fi
+echo invoked >> "${invocationLog}"
+exit 99
+`);
+    await chmod(executable, 0o755);
+    const observer = await startObserverServer(paths, 0, {
+      loadRegistry: async () => ({
+        defaults: { generator: { cli: "codex", preset: "deep" } },
+        clis: [{
+          id: "codex", adapter: "codex", executable, timeoutSeconds: 30, maxConcurrency: 1,
+          presets: [{ id: "deep", model: "gpt-safe", contextBudget: 64_000, options: {} }],
+        }],
+      }),
+    });
+    try {
+      const endpoint = `http://127.0.0.1:${observer.port}/api/launch-options`;
+      const request = () => fetch(endpoint, { headers: { Authorization: `Bearer ${observer.token}` } });
+      const responses = await Promise.all(Array.from({ length: 8 }, request));
+
+      expect(responses.every((response) => response.status === 200)).toBe(true);
+      expect((await readFile(probeLog, "utf8")).trim().split("\n")).toEqual(["probe"]);
+      await expect(readFile(invocationLog, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     } finally {
       await observer.close();
     }
@@ -300,7 +338,7 @@ describe("authenticated observer service", () => {
           presets: [{ id: "deep", model: "gpt-safe", contextBudget: 64_000, options: {} }],
         }],
       }),
-      checkInvocation: async () => ({ ready: true }),
+      probeInvocation: async () => ({ ready: true }),
     });
     try {
       const response = await fetch(`http://127.0.0.1:${observer.port}/api/launch-options`, {
